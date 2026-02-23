@@ -1,369 +1,415 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: LicenseRef-NvidiaProprietary
- *
- * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
- * property and proprietary rights in and to this material, related
- * documentation and any modifications thereto. Any use, reproduction,
- * disclosure or distribution of this material and related documentation
- * without an express license agreement from NVIDIA CORPORATION or
- * its affiliates is strictly prohibited.
  */
-
-/*
- * The Web Viewer Sample is configured by default to connect to the USD Viewer application template and includes web UI
- * elements for sending messages to a running Kit application. This is necessary for the USD Viewer template, which in
- * the default use case requires a client to send a request to open a file.
- */
-import 'bootstrap/dist/css/bootstrap.min.css';
-import { AppStreamer } from '@nvidia/omniverse-webrtc-streaming-library';
-import { Component } from 'react';
+import React from "react";
 import "./App.css";
-import Window from './Window';
-import StreamOnlyWindow from './StreamOnlyWindow';
-import { Application, AppOnlyForm, ServerURLsForm, ApplicationsForm, VersionsForm, ProfilesForm } from "./Forms"
-import LogoImage from './assets/nvidia_logo.png';
-import StreamConfig from '../stream.config.json';
-import {
-    getStreamingSessionInfo,
-    createStreamingSession,
-    destroyStreamingSession,
-    StreamItem
-} from './Endpoints';
+import AppStream from "./AppStream";
+import StreamConfig from "../stream.config.json";
+import USDAsset from "./USDAsset";
+import USDStage from "./USDStage";
+import SectionControl, { SectionState } from "./SectionControl";
 
-export const headerHeight: number = 60;
+// ✅ FIX: headerHeight import 제거 (./App 에 export 없음 + 자기 자신 import 위험)
+// - 상단 헤더가 실제로 있다면 값만 맞춰주면 됨(예: 56)
+const headerHeight = 0;
 
-enum StreamStatus {
-    IDLE,
-    INITIALIZING,
-    INITIALIZED
+interface USDAssetType {
+  name: string;
+  url: string;
 }
 
-export enum Forms {
-    IDLE,
-    AppOnly,
-    StreamURLs,
-    Applications,
-    Versions,
-    Profiles,
-    Stream,
-    StreamOnly
+interface USDPrimType {
+  name?: string;
+  path: string;
+  children?: USDPrimType[];
+}
+
+export interface AppProps {
+  sessionId: string;
+  backendUrl: string;
+  signalingserver: string;
+  signalingport: number;
+  mediaserver: string;
+  mediaport: number;
+  accessToken: string;
+  onStreamFailed: () => void;
 }
 
 interface AppState {
-    currentForm: Forms,
-    useWebUI: boolean 
-    streamServer: string,
-    appServer: string,
-    applications: Application[];
-    applicationVersions: string[];
-    applicationProfiles: string[];
-    selectedApplicationId: string;
-    selectedApplicationVersion: string;
-    selectedApplicationProfile: string;
-    streamStatus: StreamStatus;
-    connectionText: string;
-    backendUrl: string;
-    signalingserver: string;
-    signalingport: number;
-    mediaserver: string;
-    mediaport: number;
-    accessToken: string;
-    sessionId: string;
+  usdAssets: USDAssetType[];
+  selectedUSDAsset: USDAssetType;
+  usdPrims: USDPrimType[];
+  selectedUSDPrims: Set<USDPrimType>;
+  isKitReady: boolean;
+  showStream: boolean;
+  showUI: boolean;
+  isLoading: boolean;
+  loadingText: string;
+
+  // ✅ Section Control
+  sectionState: SectionState | null;
 }
 
-class App extends Component<{}, AppState>{
-    constructor(props: {}) {
-        super(props);
-        this.state = {
-            currentForm: Forms.AppOnly,
-            useWebUI: true,
-            streamServer: StreamConfig.stream.streamServer,
-            appServer: StreamConfig.stream.appServer,
-            applications: [],
-            applicationVersions: [],
-            applicationProfiles: [],
-            selectedApplicationId: '',
-            selectedApplicationVersion: '',
-            selectedApplicationProfile: '',
-            streamStatus: StreamStatus.IDLE,
-            connectionText: '',
-            backendUrl: '',
-            signalingserver: '',
-            signalingport: 0,
-            mediaserver: '',
-            mediaport: 0,
-            accessToken: '',
-            sessionId: '',
-        };
+interface AppStreamMessageType {
+  event_type: string;
+  payload: any;
+}
 
-        this._resetStream = this._resetStream.bind(this);
+export default class App extends React.Component<AppProps, AppState> {
+  private usdStageRef = React.createRef<USDStage>();
+  private _callSeq = 1;
+
+  constructor(props: AppProps) {
+    super(props);
+
+    const usdAssets: USDAssetType[] =
+      StreamConfig.source === "stream"
+        ? [
+            { name: "Sample 1", url: "${omni.usd_viewer.samples}/samples_data/stage01.usd" },
+            { name: "Sample 2", url: "${omni.usd_viewer.samples}/samples_data/stage02.usd" },
+          ]
+        : [
+            { name: "Sample 1", url: "./samples/stage01.usd" },
+            { name: "Sample 2", url: "./samples/stage02.usd" },
+          ];
+
+    this.state = {
+      usdAssets,
+      selectedUSDAsset: usdAssets[0],
+      usdPrims: [],
+      selectedUSDPrims: new Set<USDPrimType>(),
+      isKitReady: false,
+      showStream: false,
+      showUI: false,
+      loadingText:
+        StreamConfig.source === "gfn"
+          ? "Log in to GeForce NOW to view stream"
+          : StreamConfig.source === "stream"
+          ? "Waiting for stream to initialize"
+          : "Waiting for stream to begin",
+      isLoading: StreamConfig.source === "stream" ? true : false,
+
+      sectionState: null,
+    };
+  }
+
+  // =========================
+  // Common send helpers
+  // =========================
+  private _nextCallId(): number {
+    const id = this._callSeq;
+    this._callSeq += 1;
+    return id;
+  }
+
+  private _sendToKit(event_type: string, payload: any): void {
+    const message: AppStreamMessageType = { event_type, payload };
+    AppStream.sendMessage(JSON.stringify(message));
+  }
+
+  // =========================
+  // Section Control bridge
+  // =========================
+  private _sectionGet(): void {
+    const id = this._nextCallId();
+    this._sendToKit("section_get_request", { id });
+  }
+
+  private _sectionSetAll(next: SectionState): void {
+    const id = this._nextCallId();
+    this._sendToKit("section_set_all_request", {
+      id,
+      enabled: !!next.enabled,
+      axis: String(next.axis || "X"),
+      flip: !!next.flip,
+      offset: Number(next.offset ?? 0),
+    });
+  }
+
+  private _queryLoadingState(): void {
+    this._sendToKit("loadingStateQuery", {});
+  }
+
+  private _onStreamStarted(): void {
+    this._pollForKitReady();
+  }
+
+  async _pollForKitReady() {
+    if (this.state.isKitReady === true) return;
+
+    console.info("polling Kit availability");
+    this._queryLoadingState();
+    setTimeout(() => this._pollForKitReady(), 3000);
+  }
+
+  private _getAsset(path: string): USDAssetType {
+    if (!path) return { name: "", url: "" };
+
+    const getFileNameFromPath = (p: string): string | undefined => p.split(/[/\\]/).pop();
+
+    for (const asset of this.state.usdAssets) {
+      if (getFileNameFromPath(asset.url) === getFileNameFromPath(path)) return asset;
+    }
+    return { name: "", url: "" };
+  }
+
+  private _onLoggedIn(userId: string): void {
+    if (StreamConfig.source === "gfn") {
+      console.info(`Logged in to GeForce NOW as ${userId}`);
+      this.setState({ loadingText: "Waiting for stream to begin", isLoading: false });
+    }
+  }
+
+  private _openSelectedAsset(): void {
+    this.setState({ loadingText: "Loading Asset...", showStream: false, isLoading: true });
+    this.setState({ usdPrims: [], selectedUSDPrims: new Set<USDPrimType>() });
+    this.usdStageRef.current?.resetExpandedIds();
+
+    console.log(`Sending request to open asset: ${this.state.selectedUSDAsset.url}.`);
+    this._sendToKit("openStageRequest", { url: this.state.selectedUSDAsset.url });
+  }
+
+  private _onSelectUSDAsset(usdAsset: USDAssetType): void {
+    console.log(`Asset selected: ${usdAsset.name}.`);
+    this.setState({ selectedUSDAsset: usdAsset }, () => {
+      this._openSelectedAsset();
+    });
+  }
+
+  private _getChildren(usdPrim: USDPrimType | null = null): void {
+    console.log(`Requesting children for path: ${usdPrim ? usdPrim.path : "/World"}.`);
+    this._sendToKit("getChildrenRequest", {
+      prim_path: usdPrim ? usdPrim.path : "/World",
+      filters: ["USDGeom"],
+    });
+  }
+
+  private _makePickable(usdPrims: USDPrimType[]): void {
+    const paths: string[] = usdPrims.map((prim) => prim.path);
+    console.log(`Sending request to make prims pickable: ${paths}.`);
+    this._sendToKit("makePrimsPickable", { paths });
+  }
+
+  private _onSelectUSDPrims(selectedUsdPrims: Set<USDPrimType>): void {
+    this.setState({ selectedUSDPrims: selectedUsdPrims });
+
+    const paths: string[] = Array.from(selectedUsdPrims).map((obj) => obj.path);
+    this._sendToKit("selectPrimsRequest", { paths });
+
+    selectedUsdPrims.forEach((usdPrim) => this._onFillUSDPrim(usdPrim));
+  }
+
+  private _onStageReset(): void {
+    this.setState({ selectedUSDPrims: new Set<USDPrimType>() });
+    this._sendToKit("selectPrimsRequest", { paths: [] });
+    this._sendToKit("resetStage", {});
+  }
+
+  private _onFillUSDPrim(usdPrim: USDPrimType): void {
+    if (usdPrim !== null && "children" in usdPrim && !Array.isArray(usdPrim.children)) {
+      this._getChildren(usdPrim);
+    }
+  }
+
+  private _findUSDPrimByPath(path: string, array: USDPrimType[] = this.state.usdPrims): USDPrimType | null {
+    if (!Array.isArray(array)) return null;
+
+    for (const obj of array) {
+      if (obj.path === path) return obj;
+      if (obj.children && obj.children.length > 0) {
+        const found = this._findUSDPrimByPath(path, obj.children);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  private _handleCustomEvent(event: any): void {
+    if (!event) return;
+
+    // fallback: sometimes payload is JSON string in event.data
+    const parsedFromData = (() => {
+      try {
+        if (typeof event.data === "string") return JSON.parse(event.data);
+      } catch {}
+      return null;
+    })();
+
+    // unify getter
+    const evtType: string | undefined = event.event_type ?? parsedFromData?.event_type;
+    const payload: any = event.payload ?? parsedFromData?.payload;
+
+    if (!evtType) return;
+
+    if (evtType === "openedStageResult") {
+      if (payload?.result === "success") this._queryLoadingState();
+      else console.error("Kit App communicates there was an error loading: " + payload?.url);
+      return;
     }
 
-    /**
-     * Resets application state to default values
-    */
-    private _resetState() {
-        this.setState({
-            currentForm: Forms.AppOnly,
-            useWebUI: true,
-            streamServer: StreamConfig.stream.streamServer,
-            appServer: StreamConfig.stream.appServer,
-            applications: [],
-            applicationVersions: [],
-            applicationProfiles: [],
-            selectedApplicationId: '',
-            selectedApplicationVersion: '',
-            selectedApplicationProfile: '',
-            streamStatus: StreamStatus.IDLE,
-            connectionText: '',
-            backendUrl: '',
-            signalingserver: '',
-            signalingport: 0,
-            mediaserver: '',
-            mediaport: 0,
-            accessToken: '',
-            sessionId: '',
+    if (evtType === "loadingStateResponse") {
+      if (this.state.isKitReady === false) {
+        console.info("Kit is ready to load assets");
+        this.setState({ isKitReady: true });
+        this._queryLoadingState();
+        return;
+      }
+
+      const usdAsset: USDAssetType = this._getAsset(payload?.url);
+      const isStageValid: boolean = !!(usdAsset.name && usdAsset.url);
+
+      if (isStageValid && usdAsset !== undefined && this.state.selectedUSDAsset !== usdAsset) {
+        this.setState({ selectedUSDAsset: usdAsset });
+      }
+
+      if (!payload?.url) {
+        this._openSelectedAsset();
+        return;
+      }
+
+      if (!isStageValid && payload?.loading_state === "idle") {
+        console.log(`The loaded asset ${payload?.url} is invalid.`);
+        this._openSelectedAsset();
+        return;
+      }
+
+      if (isStageValid && payload?.loading_state === "idle") {
+        this._getChildren();
+        this.setState(
+          { showStream: true, loadingText: "Asset loaded", showUI: true, isLoading: false },
+          () => this._sectionGet()
+        );
+        return;
+      }
+      return;
+    }
+
+    if (evtType === "updateProgressActivity") {
+      if (this.state.loadingText !== "Loading Asset...") this.setState({ loadingText: "Loading Asset...", isLoading: true });
+      return;
+    }
+
+    if (evtType === "stageSelectionChanged") {
+      if (!Array.isArray(payload?.prims) || payload?.prims?.length === 0) {
+        this.setState({ selectedUSDPrims: new Set<USDPrimType>() });
+      } else {
+        const usdPrimsToSelect: Set<USDPrimType> = new Set<USDPrimType>();
+        payload.prims.forEach((obj: any) => {
+          const result = this._findUSDPrimByPath(obj);
+          if (result) usdPrimsToSelect.add(result);
         });
+        this.setState({ selectedUSDPrims: usdPrimsToSelect });
+      }
+      return;
     }
 
-    /**
-     * Polls for the session to be ready
-     * 
-     * @param sessionId - The ID of the session
-     */
-    async pollForSessionReady(sessionId: string) {
-        try {
-            console.info("polling for session");
-            const response = await getStreamingSessionInfo(this.state.streamServer, sessionId);
-            if (response.status === 200) {
-                console.info("Session is ready. Waiting before setup...");
-                //await this.sleep(30000); // 5 seconds delay, hardcoded for testing
-                console.info("Delay complete. Setting up stream...");
-                this.setupStream(response.data as StreamItem);
-            }
-            else {
-                setTimeout(() => this.pollForSessionReady(sessionId), 10000);
-                console.log( `Waiting for session ${sessionId} to be ready... Last checked at ${new Date().toLocaleTimeString()}`)
-            }
-        } catch (error) {
-            console.error('Error polling session info:', error);
-        }
+    if (evtType === "getChildrenResponse") {
+      const prim_path = payload?.prim_path;
+      const children = payload?.children;
+      const usdPrim = this._findUSDPrimByPath(prim_path);
+
+      if (usdPrim === null) this.setState({ usdPrims: children });
+      else {
+        usdPrim.children = children;
+        this.setState({ usdPrims: this.state.usdPrims });
+      }
+
+      if (Array.isArray(children)) this._makePickable(children);
+      return;
     }
 
-    /**
-     * Creates and sets up a new streaming session
-     * 
-     * @param appId - The ID of the Kit application
-     * @param version - The version of the Kit application
-     * @param profile - The profile of the Kit application
-     * @returns 
-     */
-   async _startStream(appId: string, version: string, profile: string) {
-        this.setState({ currentForm: Forms.IDLE, selectedApplicationProfile: profile})
-        console.log(`Creating Session for ${appId} ${version}. Errors are expected as the stream updates.`);
-        this.setState({ connectionText: "Attempting to create streaming session..." })
-        const createdStreamResponse = await createStreamingSession(this.state.streamServer, appId, version, profile);
-        if (createdStreamResponse.status > 400) {
-                console.log(`Failed to create a new streaming session for ${appId} ${version}. Error code ${createdStreamResponse.status}`);
-                alert(`Failed to create a new streaming session for ${appId} ${version}. Error code ${createdStreamResponse.status}`)
-                this._resetState()
-                return;
-            }
-        
-        this.setState({ sessionId: (createdStreamResponse.data as StreamItem).id, streamStatus: StreamStatus.INITIALIZING, connectionText: "Attempting to load stream..." })
-        if (createdStreamResponse.status === 202) {
-            this.pollForSessionReady((createdStreamResponse.data as StreamItem).id);
-            return;
-        }
-
-        this.setupStream((createdStreamResponse.data as StreamItem));
-    }
-        
-    /**
-     * Sets up the stream with the created stream data
-     * 
-     * @param createdStream - The created stream data
-     */
-    setupStream(createdStream: StreamItem) {
-        console.info("createdStream", createdStream);
-        
-        const sessionId = createdStream.id;
-        const serverIP = Object.keys(createdStream.routes)[0];
-        const routeData = createdStream.routes[serverIP].routes;
-
-        const signalingData = routeData.find((item: any) => item.description === 'signaling');
-        const mediaData = routeData.find((item: any) => item.description === 'media');
-    
-        if (!signalingData || !mediaData) {
-            console.error('Signaling or media data is missing');
-            return;
-        }
-                    
-        this.setState({
-            backendUrl: `${this.state.streamServer}/streaming/stream`,
-            signalingserver: serverIP,
-            signalingport: signalingData.source_port,
-            mediaserver: serverIP,
-            mediaport: mediaData.source_port,
-            accessToken: '',
-            sessionId: sessionId,
-            currentForm: Forms.Stream,
-            streamStatus: StreamStatus.INITIALIZED
-        });
-    }
-    
-    /**
-     * Button press for ending stream
-    */
-    private async _resetStream() {
-        await this._endStream()
-        this._resetState()
-        AppStreamer.terminate()
+    // ✅ Section responses
+    if (evtType === "section_get_response") {
+      if (payload?.response) this.setState({ sectionState: payload.response as SectionState });
+      else if (payload?.error) console.error("section_get_response error:", payload.error);
+      return;
     }
 
-
-    /**
-     * Ends the currently running stream by the unique ID
-    */
-    private async _endStream() {
-        const sessionId = this.state.sessionId;
-        if (!sessionId) {
-            return;
-        }
-
-        const response = await getStreamingSessionInfo(this.state.streamServer, sessionId);
-        if (response.status !== 200) {
-            return;
-        }
-        
-        const destroyResponse = await destroyStreamingSession(this.state.streamServer, sessionId);
-        if ('detail' in destroyResponse) {
-            alert(destroyResponse.detail);
-            return;
-        }
-
-        console.info(`Streaming Session ${sessionId} Destroyed`);
+    if (evtType === "section_set_all_response") {
+      if (payload?.response) this.setState({ sectionState: payload.response as SectionState });
+      else if (payload?.error) console.error("section_set_all_response error:", payload.error);
+      return;
     }
-            
-    render() {
+  }
 
-        return (
-            <div
-            style={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                width: '100%',
-                height: '100%'
-            }}
-            >
+  private _handleAppStreamFocus(): void {
+    console.log("User is interacting in streamed viewer");
+  }
 
-            {/* Header */}
-            <div className="header-bar">
-                <img src={LogoImage} alt="Logo" className="header-logo" />
-                    <span className="header-title">Omniverse Embedded Web Viewer Example</span>
-                </div>
+  private _handleAppStreamBlur(): void {
+    console.log("User is not interacting in streamed viewer");
+  }
 
-            { /* End Stream button */}
-            {StreamConfig.source === "stream" &&
-                <button className="nvidia-button"
-                onClick={() => this._resetStream()}
-                style={{ position: "absolute", right: "15px", top:"8px", width: "250px", visibility: this.state.streamStatus === StreamStatus.INITIALIZING || this.state.streamStatus === StreamStatus.INITIALIZED? "visible": "hidden" }}
-                >
-                End Stream
-                </button>
-            }
-            
-            { /* Idle Form */}
-            {this.state.currentForm === Forms.IDLE &&
-                <div>
-                    <div className="loading-indicator-label">
-                        {this.state.connectionText}          
-                        <div className="spinner-border" role="status" style={{ marginTop: 10, visibility: this.state.streamStatus === (StreamStatus.INITIALIZING) ? 'visible': 'hidden'}} />
-                    </div>
-                </div>
-            }
+  render() {
+    const sidebarWidth = 300;
 
-            { /* App Only Form  */}
-            {(this.state.currentForm === Forms.AppOnly) &&
-                <AppOnlyForm
-                onNext={(state) => this.setState(StreamConfig.source === "stream" ?
-                    { currentForm: Forms.StreamURLs, useWebUI: state.useWebUI } :
-                    { currentForm: Forms.Stream, useWebUI: state.useWebUI })}
-                    />        
-                }
+    return (
+      <div style={{ position: "absolute", top: headerHeight, width: "100%", height: "100%" }}>
+        <div
+          style={{
+            position: "absolute",
+            height: `calc(100% - ${headerHeight}px)`,
+            width: `calc(100% - ${sidebarWidth}px)`,
+          }}
+        >
+          {!this.state.showStream && (
+            <div className="loading-indicator-label">
+              {this.state.loadingText}
+              <div
+                className="spinner-border"
+                role="status"
+                style={{ marginTop: 10, visibility: this.state.isLoading ? "visible" : "hidden" }}
+              />
+            </div>
+          )}
 
-            { /* Stream URLs Form  */}
-            {(this.state.currentForm === Forms.StreamURLs) &&
-                <ServerURLsForm
-                    appServer={this.state.appServer}
-                    streamServer={this.state.streamServer}
-                    onNext={(appServer, streamServer, applications) => this.setState({currentForm: Forms.Applications, appServer: appServer, streamServer: streamServer, applications: applications })}
-                    onBack={(appServer, streamServer) => this.setState({currentForm: Forms.AppOnly, appServer: appServer, streamServer: streamServer })}
-                />         
-            }
-                
-            { /* Applications Form  */}
-            {(this.state.currentForm === Forms.Applications) &&
-                <ApplicationsForm
-                appServer={this.state.appServer}
-                applications={this.state.applications}
-                onNext={(applicationId, versions) => this.setState({currentForm: Forms.Versions, selectedApplicationId: applicationId, applicationVersions: versions})}
-                onBack={() => this.setState({currentForm: Forms.StreamURLs, selectedApplicationId: '', applicationVersions: []})}
-                />           
-            }
-                
-            { /* Application Versions Form  */}
-            {(this.state.currentForm === Forms.Versions) &&
-                <VersionsForm
-                appServer={this.state.appServer}
-                applicationId={this.state.selectedApplicationId}
-                versions={this.state.applicationVersions}
-                onNext={(selectedVersion, profiles) => this.setState({ currentForm: Forms.Profiles, selectedApplicationVersion: selectedVersion, applicationProfiles: profiles })}
-                onBack={() => this.setState({currentForm: Forms.Applications,  selectedApplicationVersion: '', applicationProfiles: []})}
-                />   
-            }
-                
-            { /* Application Profiles Form  */}
-            {(this.state.currentForm === Forms.Profiles) &&
-                <ProfilesForm
-                profiles={this.state.applicationProfiles}
-                onNext={(selectedApplicationProfile) => this._startStream(this.state.selectedApplicationId, this.state.selectedApplicationVersion, selectedApplicationProfile)}
-                onBack={() => this.setState({currentForm: Forms.Versions, selectedApplicationProfile: '', applicationProfiles: [] })}
-                />       
-            }
-                
-            { /* Stream with UI Form  */}
-            {(this.state.currentForm === Forms.Stream) && this.state.useWebUI &&
-                <Window
-                    sessionId={this.state.sessionId}
-                    backendUrl={this.state.backendUrl}
-                    signalingserver={this.state.signalingserver}
-                    signalingport={this.state.signalingport}
-                    mediaserver={this.state.mediaserver}
-                    mediaport={this.state.mediaport}
-                    accessToken={this.state.accessToken}
-                    onStreamFailed={this._resetStream}
-                />    
-                }
-                
-            { /* Stream without UI Form  */}
-            {(this.state.currentForm === Forms.Stream) && (!this.state.useWebUI) &&
-                <StreamOnlyWindow
-                    sessionId={this.state.sessionId}
-                    backendUrl={this.state.backendUrl}
-                    signalingserver={this.state.signalingserver}
-                    signalingport={this.state.signalingport}
-                    mediaserver={this.state.mediaserver}
-                    mediaport={this.state.mediaport}
-                    accessToken={this.state.accessToken}
-                    onStreamFailed={this._resetStream}
-                />    
-            }  
+          <AppStream
+            sessionId={this.props.sessionId}
+            backendUrl={this.props.backendUrl}
+            signalingserver={this.props.signalingserver}
+            signalingport={this.props.signalingport}
+            mediaserver={this.props.mediaserver}
+            mediaport={this.props.mediaport}
+            accessToken={this.props.accessToken}
+            onStarted={() => this._onStreamStarted()}
+            onFocus={() => this._handleAppStreamFocus()}
+            onBlur={() => this._handleAppStreamBlur()}
+            style={{ position: "relative", visibility: this.state.showStream ? "visible" : "hidden" }}
+            onLoggedIn={(userId) => this._onLoggedIn(userId)}
+            handleCustomEvent={(event) => this._handleCustomEvent(event)}
+            onStreamFailed={this.props.onStreamFailed}
+          />
         </div>
-    )
-}    
-}
 
-export default App;
+        {this.state.showUI && (
+          <>
+            <USDAsset
+              usdAssets={this.state.usdAssets}
+              selectedAssetUrl={this.state.selectedUSDAsset?.url}
+              onSelectUSDAsset={(value) => this._onSelectUSDAsset(value)}
+              width={sidebarWidth}
+            />
+
+            <USDStage
+              ref={this.usdStageRef}
+              width={sidebarWidth}
+              usdPrims={this.state.usdPrims}
+              onSelectUSDPrims={(value) => this._onSelectUSDPrims(value)}
+              selectedUSDPrims={this.state.selectedUSDPrims}
+              fillUSDPrim={(value) => this._onFillUSDPrim(value)}
+              onReset={() => this._onStageReset()}
+            />
+
+            <SectionControl
+              width={sidebarWidth}
+              value={this.state.sectionState}
+              onRefresh={() => this._sectionGet()}
+              onApplyAll={(next) => this._sectionSetAll(next)}
+            />
+          </>
+        )}
+      </div>
+    );
+  }
+}
